@@ -1,34 +1,51 @@
-const fs = require('fs');
-const path = require('path');
+const { Pool } = require('pg');
 
-const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data.json');
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false
+});
 
-const defaultData = {
-  users: [],
-  projects: [],
-  projectMembers: [],
-  tasks: [],
-  nextId: { users: 1, projects: 1, projectMembers: 1, tasks: 1 }
-};
-
-function readDB() {
-  if (!fs.existsSync(DB_PATH)) {
-    fs.writeFileSync(DB_PATH, JSON.stringify(defaultData, null, 2));
-    return JSON.parse(JSON.stringify(defaultData));
-  }
-  return JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
+async function initDB() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      password TEXT NOT NULL,
+      "createdAt" TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS projects (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      "ownerId" INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      "createdAt" TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS project_members (
+      id SERIAL PRIMARY KEY,
+      "projectId" INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+      "userId" INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      role TEXT DEFAULT 'Member',
+      "joinedAt" TIMESTAMPTZ DEFAULT NOW(),
+      UNIQUE("projectId", "userId")
+    );
+    CREATE TABLE IF NOT EXISTS tasks (
+      id SERIAL PRIMARY KEY,
+      "projectId" INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      priority TEXT DEFAULT 'Medium',
+      status TEXT DEFAULT 'Todo',
+      "assigneeId" INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      "dueDate" TIMESTAMPTZ,
+      "createdBy" INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      "createdAt" TIMESTAMPTZ DEFAULT NOW(),
+      "updatedAt" TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+  console.log('Database tables ready');
 }
 
-function writeDB(data) {
-  fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2));
-}
+initDB().catch(err => console.error('DB init error:', err));
 
-function getNextId(table) {
-  const db = readDB();
-  const id = db.nextId[table];
-  db.nextId[table]++;
-  writeDB(db);
-  return id;
-}
-
-module.exports = { readDB, writeDB, getNextId };
+module.exports = { pool };

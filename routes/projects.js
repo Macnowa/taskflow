@@ -1,186 +1,147 @@
 const express = require('express');
 const router = express.Router();
 const { body, validationResult } = require('express-validator');
-const { readDB, writeDB, getNextId } = require('../db/database');
+const { pool } = require('../db/database');
 const { authMiddleware, requireProjectAdmin, requireProjectMember } = require('../middleware/auth');
 
-// GET /api/projects - list projects for current user
-router.get('/', authMiddleware, (req, res) => {
-  const db = readDB();
-  const userId = req.user.id;
-
-  const memberProjectIds = db.projectMembers
-    .filter(m => m.userId === userId)
-    .map(m => m.projectId);
-
-  const projects = db.projects
-    .filter(p => p.ownerId === userId || memberProjectIds.includes(p.id))
-    .map(p => {
-      const owner = db.users.find(u => u.id === p.ownerId);
-      const members = db.projectMembers.filter(m => m.projectId === p.id);
-      const tasks = db.tasks.filter(t => t.projectId === p.id);
-      const role = p.ownerId === userId ? 'Admin' :
-        db.projectMembers.find(m => m.projectId === p.id && m.userId === userId)?.role;
-      return {
-        ...p,
-        ownerName: owner?.name,
-        memberCount: members.length + 1,
-        taskCount: tasks.length,
-        completedCount: tasks.filter(t => t.status === 'Done').length,
-        role
-      };
-    });
-
-  res.json(projects);
+// GET /api/projects
+router.get('/', authMiddleware, async (req, res) => {
+  const uid = req.user.id;
+  try {
+    const result = await pool.query(`
+      SELECT DISTINCT p.*,
+        u.name AS "ownerName",
+        (SELECT COUNT(*) FROM project_members pm WHERE pm."projectId" = p.id) + 1 AS "memberCount",
+        (SELECT COUNT(*) FROM tasks t WHERE t."projectId" = p.id) AS "taskCount",
+        (SELECT COUNT(*) FROM tasks t WHERE t."projectId" = p.id AND t.status = 'Done') AS "completedCount",
+        CASE WHEN p."ownerId" = $1 THEN 'Admin'
+             ELSE (SELECT role FROM project_members WHERE "projectId"=p.id AND "userId"=$1)
+        END AS role
+      FROM projects p
+      JOIN users u ON u.id = p."ownerId"
+      WHERE p."ownerId" = $1
+         OR p.id IN (SELECT "projectId" FROM project_members WHERE "userId" = $1)
+      ORDER BY p."createdAt" DESC
+    `, [uid]);
+    res.json(result.rows);
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Server error' }); }
 });
 
-// POST /api/projects - create project
+// POST /api/projects
 router.post('/', authMiddleware, [
-  body('name').trim().notEmpty().withMessage('Project name is required'),
-  body('description').optional().trim()
-], (req, res) => {
+  body('name').trim().notEmpty().withMessage('Project name is required')
+], async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-
   const { name, description } = req.body;
-  const db = readDB();
-
-  const project = {
-    id: getNextId('projects'),
-    name,
-    description: description || '',
-    ownerId: req.user.id,
-    createdAt: new Date().toISOString()
-  };
-
-  db.projects.push(project);
-  writeDB(db);
-  res.status(201).json(project);
+  try {
+    const result = await pool.query(
+      'INSERT INTO projects(name, description, "ownerId") VALUES($1,$2,$3) RETURNING *',
+      [name, description || '', req.user.id]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // GET /api/projects/:projectId
-router.get('/:projectId', authMiddleware, requireProjectMember, (req, res) => {
-  const db = readDB();
+router.get('/:projectId', authMiddleware, requireProjectMember, async (req, res) => {
   const projectId = parseInt(req.params.projectId);
-  const project = db.projects.find(p => p.id === projectId);
+  try {
+    const proj = await pool.query('SELECT * FROM projects WHERE id=$1', [projectId]);
+    const project = proj.rows[0];
 
-  const members = db.projectMembers
-    .filter(m => m.projectId === projectId)
-    .map(m => {
-      const user = db.users.find(u => u.id === m.userId);
-      return { ...m, name: user?.name, email: user?.email };
-    });
+    const membersRes = await pool.query(`
+      SELECT pm.*, u.name, u.email FROM project_members pm
+      JOIN users u ON u.id = pm."userId"
+      WHERE pm."projectId" = $1
+    `, [projectId]);
 
-  const owner = db.users.find(u => u.id === project.ownerId);
-  members.unshift({ userId: owner.id, name: owner.name, email: owner.email, role: 'Admin', isOwner: true });
+    const ownerRes = await pool.query('SELECT id, name, email FROM users WHERE id=$1', [project.ownerId]);
+    const owner = ownerRes.rows[0];
+    const members = [
+      { userId: owner.id, name: owner.name, email: owner.email, role: 'Admin', isOwner: true },
+      ...membersRes.rows.map(m => ({ ...m, userId: m.userId }))
+    ];
 
-  const tasks = db.tasks.filter(t => t.projectId === projectId).map(t => {
-    const assignee = t.assigneeId ? db.users.find(u => u.id === t.assigneeId) : null;
-    return { ...t, assigneeName: assignee?.name };
-  });
+    const tasksRes = await pool.query(`
+      SELECT t.*, u.name AS "assigneeName" FROM tasks t
+      LEFT JOIN users u ON u.id = t."assigneeId"
+      WHERE t."projectId" = $1
+      ORDER BY t."createdAt" DESC
+    `, [projectId]);
 
-  res.json({ ...project, members, tasks, role: req.projectRole });
+    res.json({ ...project, members, tasks: tasksRes.rows, role: req.projectRole });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Server error' }); }
 });
 
 // PUT /api/projects/:projectId
 router.put('/:projectId', authMiddleware, requireProjectAdmin, [
-  body('name').trim().notEmpty().withMessage('Project name is required')
-], (req, res) => {
+  body('name').trim().notEmpty()
+], async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-
-  const db = readDB();
+  const { name, description } = req.body;
   const projectId = parseInt(req.params.projectId);
-  const idx = db.projects.findIndex(p => p.id === projectId);
-
-  db.projects[idx] = { ...db.projects[idx], ...req.body, id: projectId };
-  writeDB(db);
-  res.json(db.projects[idx]);
+  try {
+    const result = await pool.query(
+      'UPDATE projects SET name=$1, description=$2 WHERE id=$3 RETURNING *',
+      [name, description || '', projectId]
+    );
+    res.json(result.rows[0]);
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // DELETE /api/projects/:projectId
-router.delete('/:projectId', authMiddleware, (req, res) => {
-  const db = readDB();
+router.delete('/:projectId', authMiddleware, async (req, res) => {
   const projectId = parseInt(req.params.projectId);
-  const project = db.projects.find(p => p.id === projectId);
-
-  if (!project) return res.status(404).json({ error: 'Not found' });
-  if (project.ownerId !== req.user.id) return res.status(403).json({ error: 'Only owner can delete' });
-
-  db.projects = db.projects.filter(p => p.id !== projectId);
-  db.projectMembers = db.projectMembers.filter(m => m.projectId !== projectId);
-  db.tasks = db.tasks.filter(t => t.projectId !== projectId);
-  writeDB(db);
-  res.json({ message: 'Project deleted' });
+  try {
+    const proj = await pool.query('SELECT * FROM projects WHERE id=$1', [projectId]);
+    if (!proj.rows.length) return res.status(404).json({ error: 'Not found' });
+    if (proj.rows[0].ownerId !== req.user.id) return res.status(403).json({ error: 'Only owner can delete' });
+    await pool.query('DELETE FROM projects WHERE id=$1', [projectId]);
+    res.json({ message: 'Project deleted' });
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
-// POST /api/projects/:projectId/members - add member
+// POST /api/projects/:projectId/members
 router.post('/:projectId/members', authMiddleware, requireProjectAdmin, [
-  body('email').isEmail().withMessage('Valid email required'),
-  body('role').isIn(['Admin', 'Member']).withMessage('Role must be Admin or Member')
-], (req, res) => {
+  body('email').isEmail(),
+  body('role').isIn(['Admin', 'Member'])
+], async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-
-  const db = readDB();
   const projectId = parseInt(req.params.projectId);
   const { email, role } = req.body;
+  try {
+    const userRes = await pool.query('SELECT * FROM users WHERE email=$1', [email]);
+    if (!userRes.rows.length) return res.status(404).json({ error: 'User not found with that email' });
+    const userToAdd = userRes.rows[0];
 
-  const userToAdd = db.users.find(u => u.email === email);
-  if (!userToAdd) return res.status(404).json({ error: 'User not found with that email' });
+    const proj = await pool.query('SELECT * FROM projects WHERE id=$1', [projectId]);
+    if (proj.rows[0].ownerId === userToAdd.id) return res.status(400).json({ error: 'User is project owner' });
 
-  const project = db.projects.find(p => p.id === projectId);
-  if (project.ownerId === userToAdd.id) return res.status(400).json({ error: 'User is project owner' });
+    const existing = await pool.query(
+      'SELECT id FROM project_members WHERE "projectId"=$1 AND "userId"=$2',
+      [projectId, userToAdd.id]
+    );
+    if (existing.rows.length) return res.status(400).json({ error: 'User already a member' });
 
-  const existing = db.projectMembers.find(m => m.projectId === projectId && m.userId === userToAdd.id);
-  if (existing) return res.status(400).json({ error: 'User already a member' });
-
-  const member = {
-    id: getNextId('projectMembers'),
-    projectId,
-    userId: userToAdd.id,
-    role,
-    joinedAt: new Date().toISOString()
-  };
-
-  db.projectMembers.push(member);
-  writeDB(db);
-  res.status(201).json({ ...member, name: userToAdd.name, email: userToAdd.email });
-});
-
-// PUT /api/projects/:projectId/members/:userId - update member role
-router.put('/:projectId/members/:userId', authMiddleware, requireProjectAdmin, [
-  body('role').isIn(['Admin', 'Member']).withMessage('Role must be Admin or Member')
-], (req, res) => {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-
-  const db = readDB();
-  const projectId = parseInt(req.params.projectId);
-  const userId = parseInt(req.params.userId);
-  const { role } = req.body;
-
-  const idx = db.projectMembers.findIndex(m => m.projectId === projectId && m.userId === userId);
-  if (idx === -1) return res.status(404).json({ error: 'Member not found' });
-
-  db.projectMembers[idx].role = role;
-  writeDB(db);
-
-  const user = db.users.find(u => u.id === userId);
-  res.json({ ...db.projectMembers[idx], name: user?.name, email: user?.email });
+    const result = await pool.query(
+      'INSERT INTO project_members("projectId","userId",role) VALUES($1,$2,$3) RETURNING *',
+      [projectId, userToAdd.id, role]
+    );
+    res.status(201).json({ ...result.rows[0], name: userToAdd.name, email: userToAdd.email, userId: userToAdd.id });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Server error' }); }
 });
 
 // DELETE /api/projects/:projectId/members/:userId
-router.delete('/:projectId/members/:userId', authMiddleware, requireProjectAdmin, (req, res) => {
-  const db = readDB();
+router.delete('/:projectId/members/:userId', authMiddleware, requireProjectAdmin, async (req, res) => {
   const projectId = parseInt(req.params.projectId);
   const userId = parseInt(req.params.userId);
-
-  db.projectMembers = db.projectMembers.filter(
-    m => !(m.projectId === projectId && m.userId === userId)
-  );
-  writeDB(db);
-  res.json({ message: 'Member removed' });
+  try {
+    await pool.query('DELETE FROM project_members WHERE "projectId"=$1 AND "userId"=$2', [projectId, userId]);
+    res.json({ message: 'Member removed' });
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 module.exports = router;

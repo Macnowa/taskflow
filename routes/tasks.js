@@ -1,19 +1,23 @@
 const express = require('express');
 const router = express.Router();
 const { body, validationResult } = require('express-validator');
-const { readDB, writeDB, getNextId } = require('../db/database');
+const { pool } = require('../db/database');
 const { authMiddleware, requireProjectAdmin, requireProjectMember } = require('../middleware/auth');
 
 // GET /api/projects/:projectId/tasks
-router.get('/:projectId/tasks', authMiddleware, requireProjectMember, (req, res) => {
-  const db = readDB();
+router.get('/:projectId/tasks', authMiddleware, requireProjectMember, async (req, res) => {
   const projectId = parseInt(req.params.projectId);
-  const tasks = db.tasks.filter(t => t.projectId === projectId).map(t => {
-    const assignee = t.assigneeId ? db.users.find(u => u.id === t.assigneeId) : null;
-    const creator = db.users.find(u => u.id === t.createdBy);
-    return { ...t, assigneeName: assignee?.name, creatorName: creator?.name };
-  });
-  res.json(tasks);
+  try {
+    const result = await pool.query(`
+      SELECT t.*, u.name AS "assigneeName", c.name AS "creatorName"
+      FROM tasks t
+      LEFT JOIN users u ON u.id = t."assigneeId"
+      LEFT JOIN users c ON c.id = t."createdBy"
+      WHERE t."projectId" = $1
+      ORDER BY t."createdAt" DESC
+    `, [projectId]);
+    res.json(result.rows);
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // POST /api/projects/:projectId/tasks
@@ -21,94 +25,76 @@ router.post('/:projectId/tasks', authMiddleware, requireProjectMember, [
   body('title').trim().notEmpty().withMessage('Title is required'),
   body('priority').optional().isIn(['Low', 'Medium', 'High']),
   body('status').optional().isIn(['Todo', 'In Progress', 'Done']),
-  body('dueDate').optional().isISO8601().withMessage('Invalid date format')
-], (req, res) => {
+  body('dueDate').optional({ nullable: true }).isISO8601()
+], async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-
-  const db = readDB();
   const projectId = parseInt(req.params.projectId);
   const { title, description, priority, status, assigneeId, dueDate } = req.body;
-
-  // Validate assignee is a project member
-  if (assigneeId) {
-    const project = db.projects.find(p => p.id === projectId);
-    const isOwner = project.ownerId === parseInt(assigneeId);
-    const isMember = db.projectMembers.find(m => m.projectId === projectId && m.userId === parseInt(assigneeId));
-    if (!isOwner && !isMember) return res.status(400).json({ error: 'Assignee must be a project member' });
-  }
-
-  const task = {
-    id: getNextId('tasks'),
-    projectId,
-    title,
-    description: description || '',
-    priority: priority || 'Medium',
-    status: status || 'Todo',
-    assigneeId: assigneeId ? parseInt(assigneeId) : null,
-    dueDate: dueDate || null,
-    createdBy: req.user.id,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
-  };
-
-  db.tasks.push(task);
-  writeDB(db);
-
-  const assignee = task.assigneeId ? db.users.find(u => u.id === task.assigneeId) : null;
-  res.status(201).json({ ...task, assigneeName: assignee?.name });
+  try {
+    const result = await pool.query(`
+      INSERT INTO tasks("projectId", title, description, priority, status, "assigneeId", "dueDate", "createdBy")
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *
+    `, [projectId, title, description || '', priority || 'Medium', status || 'Todo',
+        assigneeId || null, dueDate || null, req.user.id]);
+    const task = result.rows[0];
+    if (task.assigneeId) {
+      const u = await pool.query('SELECT name FROM users WHERE id=$1', [task.assigneeId]);
+      task.assigneeName = u.rows[0]?.name;
+    }
+    res.status(201).json(task);
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Server error' }); }
 });
 
 // PUT /api/projects/:projectId/tasks/:taskId
-router.put('/:projectId/tasks/:taskId', authMiddleware, requireProjectMember, [
-  body('title').optional().trim().notEmpty(),
-  body('priority').optional().isIn(['Low', 'Medium', 'High']),
-  body('status').optional().isIn(['Todo', 'In Progress', 'Done']),
-  body('dueDate').optional({ nullable: true }).isISO8601().withMessage('Invalid date')
-], (req, res) => {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-
-  const db = readDB();
-  const taskId = parseInt(req.params.taskId);
+router.put('/:projectId/tasks/:taskId', authMiddleware, requireProjectMember, async (req, res) => {
   const projectId = parseInt(req.params.projectId);
+  const taskId = parseInt(req.params.taskId);
+  const { title, description, priority, status, assigneeId, dueDate } = req.body;
+  try {
+    const existing = await pool.query('SELECT * FROM tasks WHERE id=$1 AND "projectId"=$2', [taskId, projectId]);
+    if (!existing.rows.length) return res.status(404).json({ error: 'Task not found' });
+    const task = existing.rows[0];
 
-  const idx = db.tasks.findIndex(t => t.id === taskId && t.projectId === projectId);
-  if (idx === -1) return res.status(404).json({ error: 'Task not found' });
-
-  // Members can only update status on assigned tasks; admins can edit all
-  const task = db.tasks[idx];
-  if (req.projectRole === 'Member') {
-    const allowedFields = ['status'];
-    const hasDisallowedFields = Object.keys(req.body).some(k => !allowedFields.includes(k));
-    if (hasDisallowedFields && task.assigneeId !== req.user.id && task.createdBy !== req.user.id) {
-      return res.status(403).json({ error: 'Members can only edit tasks they created or are assigned to' });
+    if (req.projectRole === 'Member') {
+      const hasDisallowed = Object.keys(req.body).some(k => !['status'].includes(k));
+      if (hasDisallowed && task.assigneeId !== req.user.id && task.createdBy !== req.user.id) {
+        return res.status(403).json({ error: 'Members can only edit tasks they created or are assigned to' });
+      }
     }
-  }
 
-  const updated = {
-    ...task,
-    ...req.body,
-    id: taskId,
-    projectId,
-    assigneeId: req.body.assigneeId !== undefined ? (req.body.assigneeId ? parseInt(req.body.assigneeId) : null) : task.assigneeId,
-    updatedAt: new Date().toISOString()
-  };
+    const result = await pool.query(`
+      UPDATE tasks SET
+        title = COALESCE($1, title),
+        description = COALESCE($2, description),
+        priority = COALESCE($3, priority),
+        status = COALESCE($4, status),
+        "assigneeId" = $5,
+        "dueDate" = $6,
+        "updatedAt" = NOW()
+      WHERE id=$7 AND "projectId"=$8 RETURNING *
+    `, [title || task.title, description ?? task.description,
+        priority || task.priority, status || task.status,
+        assigneeId !== undefined ? (assigneeId || null) : task.assigneeId,
+        dueDate !== undefined ? (dueDate || null) : task.dueDate,
+        taskId, projectId]);
 
-  db.tasks[idx] = updated;
-  writeDB(db);
-
-  const assignee = updated.assigneeId ? db.users.find(u => u.id === updated.assigneeId) : null;
-  res.json({ ...updated, assigneeName: assignee?.name });
+    const updated = result.rows[0];
+    if (updated.assigneeId) {
+      const u = await pool.query('SELECT name FROM users WHERE id=$1', [updated.assigneeId]);
+      updated.assigneeName = u.rows[0]?.name;
+    }
+    res.json(updated);
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Server error' }); }
 });
 
 // DELETE /api/projects/:projectId/tasks/:taskId
-router.delete('/:projectId/tasks/:taskId', authMiddleware, requireProjectAdmin, (req, res) => {
-  const db = readDB();
+router.delete('/:projectId/tasks/:taskId', authMiddleware, requireProjectAdmin, async (req, res) => {
   const taskId = parseInt(req.params.taskId);
-  db.tasks = db.tasks.filter(t => t.id !== taskId);
-  writeDB(db);
-  res.json({ message: 'Task deleted' });
+  try {
+    await pool.query('DELETE FROM tasks WHERE id=$1', [taskId]);
+    res.json({ message: 'Task deleted' });
+  } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 module.exports = router;

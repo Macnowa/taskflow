@@ -1,54 +1,56 @@
 const express = require('express');
 const router = express.Router();
-const { readDB } = require('../db/database');
+const { pool } = require('../db/database');
 const { authMiddleware } = require('../middleware/auth');
 
-// GET /api/dashboard - overview for current user
-router.get('/', authMiddleware, (req, res) => {
-  const db = readDB();
-  const userId = req.user.id;
-  const now = new Date();
+router.get('/', authMiddleware, async (req, res) => {
+  const uid = req.user.id;
+  try {
+    const projectIds = await pool.query(`
+      SELECT p.id FROM projects p
+      WHERE p."ownerId" = $1
+         OR p.id IN (SELECT "projectId" FROM project_members WHERE "userId" = $1)
+    `, [uid]);
+    const ids = projectIds.rows.map(r => r.id);
+    if (!ids.length) {
+      return res.json({ stats: { totalProjects:0, totalTasks:0, myTasks:0, completedTasks:0, inProgressTasks:0, todoTasks:0, overdueTasks:0 }, overdueTasks:[], recentTasks:[] });
+    }
 
-  const memberProjectIds = db.projectMembers
-    .filter(m => m.userId === userId)
-    .map(m => m.projectId);
+    const idList = ids.join(',');
+    const [statsRes, myTasksRes, overdueRes, recentRes] = await Promise.all([
+      pool.query(`SELECT COUNT(*) AS total FROM tasks WHERE "projectId" = ANY($1)`, [ids]),
+      pool.query(`SELECT * FROM tasks WHERE "projectId" = ANY($1) AND "assigneeId" = $2`, [ids, uid]),
+      pool.query(`
+        SELECT t.*, p.name AS "projectName" FROM tasks t
+        JOIN projects p ON p.id = t."projectId"
+        WHERE t."projectId" = ANY($1) AND t."assigneeId" = $2
+          AND t."dueDate" < NOW() AND t.status != 'Done'
+        ORDER BY t."dueDate" ASC LIMIT 5
+      `, [ids, uid]),
+      pool.query(`
+        SELECT t.*, p.name AS "projectName", u.name AS "assigneeName" FROM tasks t
+        JOIN projects p ON p.id = t."projectId"
+        LEFT JOIN users u ON u.id = t."assigneeId"
+        WHERE t."projectId" = ANY($1)
+        ORDER BY t."updatedAt" DESC LIMIT 10
+      `, [ids])
+    ]);
 
-  const myProjectIds = db.projects
-    .filter(p => p.ownerId === userId || memberProjectIds.includes(p.id))
-    .map(p => p.id);
-
-  const allTasks = db.tasks.filter(t => myProjectIds.includes(t.projectId));
-  const myTasks = allTasks.filter(t => t.assigneeId === userId);
-
-  const overdueTasks = myTasks.filter(t =>
-    t.dueDate && new Date(t.dueDate) < now && t.status !== 'Done'
-  ).map(t => {
-    const project = db.projects.find(p => p.id === t.projectId);
-    return { ...t, projectName: project?.name };
-  });
-
-  const recentTasks = allTasks
-    .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))
-    .slice(0, 10)
-    .map(t => {
-      const project = db.projects.find(p => p.id === t.projectId);
-      const assignee = t.assigneeId ? db.users.find(u => u.id === t.assigneeId) : null;
-      return { ...t, projectName: project?.name, assigneeName: assignee?.name };
+    const myTasks = myTasksRes.rows;
+    res.json({
+      stats: {
+        totalProjects: ids.length,
+        totalTasks: parseInt(statsRes.rows[0].total),
+        myTasks: myTasks.length,
+        completedTasks: myTasks.filter(t => t.status === 'Done').length,
+        inProgressTasks: myTasks.filter(t => t.status === 'In Progress').length,
+        todoTasks: myTasks.filter(t => t.status === 'Todo').length,
+        overdueTasks: overdueRes.rows.length
+      },
+      overdueTasks: overdueRes.rows,
+      recentTasks: recentRes.rows
     });
-
-  res.json({
-    stats: {
-      totalProjects: myProjectIds.length,
-      totalTasks: allTasks.length,
-      myTasks: myTasks.length,
-      completedTasks: myTasks.filter(t => t.status === 'Done').length,
-      inProgressTasks: myTasks.filter(t => t.status === 'In Progress').length,
-      todoTasks: myTasks.filter(t => t.status === 'Todo').length,
-      overdueTasks: overdueTasks.length
-    },
-    overdueTasks: overdueTasks.slice(0, 5),
-    recentTasks
-  });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Server error' }); }
 });
 
 module.exports = router;
